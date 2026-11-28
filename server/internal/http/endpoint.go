@@ -14,7 +14,8 @@ type Endpoint struct {
 	LoginRedirectURI string
 
 	// AllowUnauthenticated requests, if false unauthenticated requests will error.
-	// AllowUnactivated allows unactivated user accounts to access the endpoint.
+	// AllowUnactivated allows logged in but unactivated user accounts to access the endpoint.
+	// Unauthenticated requests are governed only by AllowUnauthenticated.
 	AllowUnauthenticated bool
 	AllowUnactivated     bool
 
@@ -38,8 +39,8 @@ func (endpoint Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Require Activation
-	if !endpoint.AllowUnactivated && !auth.IsActivated(ctx) {
+	// Require Activation (only applies to logged in users)
+	if !endpoint.AllowUnactivated && auth.IsAuthenticated(ctx) && !auth.IsActivated(ctx) {
 		slog.WarnContext(ctx, "http unactivated user request forbidden", "http_method", r.Method, "http_url", r.URL.String())
 		http.Error(w, "must be activated", http.StatusForbidden)
 		return

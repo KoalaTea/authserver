@@ -7,9 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt"
 	"github.com/koalatea/authserver/server/ent"
@@ -20,6 +21,9 @@ import (
 const (
 	OAuthCookieName   = "oauth-state"
 	SessionCookieName = "auth-session"
+
+	// GoogleProfileURL is the endpoint used to obtain profile information for Google logins
+	GoogleProfileURL = "https://www.googleapis.com/oauth2/v3/userinfo"
 )
 
 var (
@@ -50,60 +54,23 @@ func NewOAuthLoginHandler(cfg oauth2.Config, privKey ed25519.PrivateKey) http.Ha
 		// Redirect to identity provider
 		http.Redirect(w, req, url, http.StatusFound)
 
-		log.Printf("[INFO] [OAuth] starting flow for new login")
+		slog.InfoContext(req.Context(), "starting oauth flow for new login")
 	})
 }
 
-// NewOAuthAuthorizationHandler returns an http endpoint that validates the request was
-// redirected from the identity provider after a consent flow and initializes a user session
-func NewOAuthAuthorizationHandler(cfg oauth2.Config, pubKey ed25519.PublicKey, graph *ent.Client, profileURL string) http.Handler {
+// NewGoogleCallbackHandler returns an http endpoint that validates the request was
+// redirected from Google after a consent flow and initializes a user session
+func NewGoogleCallbackHandler(cfg oauth2.Config, pubKey ed25519.PublicKey, graph *ent.Client, profileURL string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		// Determine state presented in redirect
-		presentedState := req.FormValue("state")
-		if presentedState == "" {
-			http.Error(w, ErrOAuthNoStatePresented.Error(), http.StatusBadRequest)
-			return
-		}
-
-		// Lookup OAuth cookie for verification
-		var oauthCookie *http.Cookie
-		for _, cookie := range req.Cookies() {
-			if cookie.Name == OAuthCookieName {
-				oauthCookie = cookie
-				break
-			}
-		}
-		if oauthCookie == nil {
-			http.Error(w, ErrOAuthNoCookieFound.Error(), http.StatusBadRequest)
-			return
-		}
-
-		// Verify JWT in provided OAuth cookie
-		var claims jwt.StandardClaims
-		stateToken, err := jwt.ParseWithClaims(oauthCookie.Value, &claims, func(stateToken *jwt.Token) (interface{}, error) {
-			// Ensure ed25519 was used
-			if _, ok := stateToken.Method.(*jwt.SigningMethodEd25519); !ok {
-				return nil, fmt.Errorf("unexpected signing method: %v", stateToken.Header["alg"])
-			}
-
-			return pubKey, nil
-		})
-		if err != nil || !stateToken.Valid {
-			http.Error(w, ErrOAuthInvalidCookie.Error(), http.StatusBadRequest)
-			return
-		}
-
-		// Ensure presented OAuth state matches expected (stored in JWT)
-		if presentedState != claims.Id {
-			http.Error(w, ErrOAuthInvalidState.Error(), http.StatusUnauthorized)
+		if err := verifyOAuthState(req, pubKey); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
 		// Exchange the authorization code for an access token from the IDP
-		code := req.FormValue("code")
-		accessToken, err := cfg.Exchange(req.Context(), code)
+		accessToken, err := cfg.Exchange(req.Context(), req.FormValue("code"))
 		if err != nil {
-			log.Printf("[ERROR] [OAuth] failed to exchange auth code for an access token: %v", err)
+			slog.ErrorContext(req.Context(), "failed to exchange auth code for an access token", "err", err)
 			http.Error(w, ErrOAuthExchangeFailed.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -112,7 +79,7 @@ func NewOAuthAuthorizationHandler(cfg oauth2.Config, pubKey ed25519.PublicKey, g
 		client := cfg.Client(req.Context(), accessToken)
 		resp, err := client.Get(profileURL)
 		if err != nil {
-			log.Printf("[ERROR] [OAuth] failed to obtain profile info: %v", err)
+			slog.ErrorContext(req.Context(), "failed to obtain profile info", "err", err)
 			http.Error(w, ErrOAuthFailedToObtainProfileInfo.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -120,63 +87,111 @@ func NewOAuthAuthorizationHandler(cfg oauth2.Config, pubKey ed25519.PublicKey, g
 
 		// Parse Profile Info
 		var profile struct {
-			OAuthID    string `json:"sub"`
-			PhotoURL   string `json:"picture"`
-			Email      string `json:"email"`
-			Name       string `json:"name"`
-			IsVerified bool   `json:"email_verified"`
+			OAuthID string `json:"sub"`
+			Email   string `json:"email"`
+			Name    string `json:"name"`
 		}
-		decoder := json.NewDecoder(resp.Body)
-		if err := decoder.Decode(&profile); err != nil {
-			log.Printf("[ERROR] [OAuth] failed to parse profile info: %v", err)
+		if err := json.NewDecoder(resp.Body).Decode(&profile); err != nil {
+			slog.ErrorContext(req.Context(), "failed to parse profile info", "err", err)
 			http.Error(w, ErrOAuthFailedToParseProfileInfo.Error(), http.StatusInternalServerError)
 			return
 		}
 		if profile.OAuthID == "" {
-			log.Printf("[ERROR] [OAuth] profile info was missing OAuthID")
+			slog.ErrorContext(req.Context(), "profile info was missing OAuthID")
 			http.Error(w, ErrOAuthInvalidProfileInfo.Error(), http.StatusInternalServerError)
 			return
 		}
 
-		// Lookup the user
-		usr, err := graph.User.Query().
-			Where(user.OAuthID(profile.OAuthID)).
-			Only(req.Context())
-		if err == nil {
-			http.SetCookie(w, &http.Cookie{
-				Name:     SessionCookieName,
-				Value:    usr.SessionToken,
-				Path:     "/",
-				HttpOnly: true,
-				Expires:  time.Now().AddDate(0, 1, 0),
-			})
-			log.Printf("[INFO] [OAuth] new login for user %q", usr.Name)
-			return
-		}
+		LoginUser(w, req, graph, profile.OAuthID, DisplayName(profile.Name, profile.Email))
+	})
+}
 
-		// If we encountered a DB error, fail
-		if !ent.IsNotFound(err) {
-			log.Printf("[ERROR] [OAuth] failed to lookup user profile: %v", err)
+// LoginUser looks up the user with the given OAuth identity, creating an unactivated user if one does not exist,
+// then sets the session cookie and redirects to the UI
+func LoginUser(w http.ResponseWriter, req *http.Request, graph *ent.Client, identity string, name string) {
+	ctx := req.Context()
+	usr, err := graph.User.Query().
+		Where(user.OAuthID(identity)).
+		Only(ctx)
+	if ent.IsNotFound(err) {
+		// If the user is not yet registered, create the user
+		usr, err = graph.User.Create().
+			SetName(name).
+			SetOAuthID(identity).
+			Save(ctx)
+		if err != nil {
+			slog.ErrorContext(ctx, "failed to register user", "err", err)
 			http.Error(w, ErrOAuthFailedUserLookup.Error(), http.StatusInternalServerError)
 			return
 		}
+		slog.InfoContext(ctx, "registered new user", "user_name", usr.Name, "user_id", usr.ID)
+	} else if err != nil {
+		slog.ErrorContext(ctx, "failed to lookup user profile", "err", err)
+		http.Error(w, ErrOAuthFailedUserLookup.Error(), http.StatusInternalServerError)
+		return
+	} else {
+		slog.InfoContext(ctx, "new login for user", "user_name", usr.Name, "user_id", usr.ID)
+	}
 
-		// If the user is not yet registered, create the user
-		usr = graph.User.Create().
-			SetName(profile.Name).
-			SetOAuthID(profile.OAuthID).
-			SaveX(req.Context())
+	SetSessionCookie(w, usr.SessionToken)
+	http.Redirect(w, req, "/", http.StatusFound)
+}
 
-		http.SetCookie(w, &http.Cookie{
-			Name:     SessionCookieName,
-			Value:    usr.SessionToken,
-			Path:     "/",
-			HttpOnly: true,
-			Expires:  time.Now().AddDate(0, 1, 0),
-		})
-		log.Printf("[INFO] [OAuth] registered new user %q", usr.Name)
-
+// SetSessionCookie sets the cookie used to authenticate the user's session
+func SetSessionCookie(w http.ResponseWriter, sessionToken string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    sessionToken,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  time.Now().AddDate(0, 1, 0),
 	})
+}
+
+// DisplayName returns the first non-empty candidate, trimmed to fit the user name length limits (3-25 characters)
+func DisplayName(candidates ...string) string {
+	for _, name := range candidates {
+		if utf8.RuneCountInString(name) > 25 {
+			name = string([]rune(name)[:25])
+		}
+		if utf8.RuneCountInString(name) >= 3 {
+			return name
+		}
+	}
+	return "user"
+}
+
+// verifyOAuthState ensures the state presented in the redirect matches the state stored in the signed OAuth cookie
+func verifyOAuthState(req *http.Request, pubKey ed25519.PublicKey) error {
+	presentedState := req.FormValue("state")
+	if presentedState == "" {
+		return ErrOAuthNoStatePresented
+	}
+
+	oauthCookie, err := req.Cookie(OAuthCookieName)
+	if err != nil {
+		return ErrOAuthNoCookieFound
+	}
+
+	// Verify JWT in provided OAuth cookie
+	var claims jwt.StandardClaims
+	stateToken, err := jwt.ParseWithClaims(oauthCookie.Value, &claims, func(stateToken *jwt.Token) (interface{}, error) {
+		// Ensure ed25519 was used
+		if _, ok := stateToken.Method.(*jwt.SigningMethodEd25519); !ok {
+			return nil, fmt.Errorf("unexpected signing method: %v", stateToken.Header["alg"])
+		}
+		return pubKey, nil
+	})
+	if err != nil || !stateToken.Valid {
+		return ErrOAuthInvalidCookie
+	}
+
+	// Ensure presented OAuth state matches expected (stored in JWT)
+	if presentedState != claims.Id {
+		return ErrOAuthInvalidState
+	}
+	return nil
 }
 
 func newOAuthStateCookie(privKey ed25519.PrivateKey, state string) *http.Cookie {
@@ -195,8 +210,10 @@ func newOAuthStateCookie(privKey ed25519.PrivateKey, state string) *http.Cookie 
 	return &http.Cookie{
 		Name:     OAuthCookieName,
 		Value:    tokenStr,
+		Path:     "/",
 		Secure:   true,
 		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  expiresAt,
 	}
 }
