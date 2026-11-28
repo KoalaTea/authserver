@@ -28,7 +28,7 @@ import (
 	"github.com/koalatea/authserver/server/oidc"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
+	googleoauth "golang.org/x/oauth2/google"
 )
 
 type Server struct {
@@ -37,27 +37,7 @@ type Server struct {
 	graph       *ent.Client
 }
 
-func newServer(ctx context.Context, options ...func(*Config)) (*Server, error) {
-	cfg := &Config{}
-	for _, opt := range options {
-		opt(cfg)
-	}
-
-	// Initialize oauth config
-	oauth := oauth2.Config{
-		ClientID:     cfg.ClientID,
-		ClientSecret: cfg.SecretKey,
-		RedirectURL:  "http://localhost:8080/oauth/authorize",
-		Scopes: []string{
-			"https://www.googleapis.com/auth/userinfo.profile",
-		},
-		Endpoint: google.Endpoint,
-	}
-	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to generate keys for usage in oauth flow", "err", err)
-	}
-
+func newServer(ctx context.Context, cfg *Config) (*Server, error) {
 	// Create Ent Client and Initialize graph schema
 	graph, err := dbConnect(ctx)
 	if err != nil {
@@ -81,20 +61,26 @@ func newServer(ctx context.Context, options ...func(*Config)) (*Server, error) {
 		"/graphql": internalHttp.Endpoint{
 			Handler: newGraphqlHandler(graph, certProvider),
 		},
-		"/oauth/login": internalHttp.Endpoint{
-			Handler:              oauthclient.NewOAuthLoginHandler(oauth, privKey),
-			AllowUnauthenticated: true,
-		},
-		"/oauth/authorize": internalHttp.Endpoint{
-			Handler:              oauthclient.NewOAuthAuthorizationHandler(oauth, pubKey, graph, "https://www.googleapis.com/oauth2/v3/userinfo"),
-			AllowUnauthenticated: true,
-		},
 		// trailing slash is required to work with react
 		"/": internalHttp.Endpoint{
 			Handler: www.NewHandler(httpLogger),
 		},
 	}
 	routes.Extend(oidcProvider.GetHandlers())
+
+	switch {
+	case cfg.Auth.Bypass:
+		slog.WarnContext(ctx, "authentication is bypassed, do not use in production as all requests are treated as an activated user")
+	case cfg.Auth.Google != nil:
+		googleRoutes, err := newGoogleRoutes(cfg.Auth.Google, graph)
+		if err != nil {
+			graph.Close()
+			return nil, err
+		}
+		routes.Extend(googleRoutes)
+	default:
+		slog.WarnContext(ctx, "no authentication method is configured, users will not be able to log in")
+	}
 
 	// If performance profiling has been enabled, register the profiling routes
 	if cfg.PProfEnabled {
@@ -107,15 +93,45 @@ func newServer(ctx context.Context, options ...func(*Config)) (*Server, error) {
 	}
 
 	authOpt := internalHttp.WithAuthentication(graph)
-	if cfg.BypassAuth {
+	if cfg.Auth.Bypass {
 		authOpt = internalHttp.WithAuthenticationBypass(graph)
 	}
 	router := internalHttp.NewServer(routes, authOpt)
 
 	// run the Metric server and the authserver
 	metricsHTTP := newMetricsServer()
-	s := &Server{MetricsHTTP: metricsHTTP, HTTP: &http.Server{Addr: "0.0.0.0:8080", Handler: router}}
+	s := &Server{MetricsHTTP: metricsHTTP, HTTP: &http.Server{Addr: "0.0.0.0:8080", Handler: router}, graph: graph}
 	return s, nil
+}
+
+// newGoogleRoutes registers the Google OAuth login routes
+func newGoogleRoutes(google *OAuthClientConfig, graph *ent.Client) (internalHttp.RouteMap, error) {
+	oauth := oauth2.Config{
+		ClientID:     google.ClientID,
+		ClientSecret: google.ClientSecret,
+		RedirectURL:  google.RedirectURL,
+		Scopes: []string{
+			"https://www.googleapis.com/auth/userinfo.profile",
+		},
+		Endpoint: googleoauth.Endpoint,
+	}
+
+	// Key used to sign the OAuth state cookie
+	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate oauth state signing key: %w", err)
+	}
+
+	return internalHttp.RouteMap{
+		"/oauth/login": internalHttp.Endpoint{
+			Handler:              oauthclient.NewOAuthLoginHandler(oauth, privKey),
+			AllowUnauthenticated: true,
+		},
+		"/oauth/authorize": internalHttp.Endpoint{
+			Handler:              oauthclient.NewGoogleCallbackHandler(oauth, pubKey, graph, oauthclient.GoogleProfileURL),
+			AllowUnauthenticated: true,
+		},
+	}, nil
 }
 
 func newMetricsServer() *http.Server {

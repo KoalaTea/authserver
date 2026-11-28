@@ -55,35 +55,42 @@ func newApp(ctx context.Context) (app *cli.Command) {
 				Usage:   "Certificate Authority private key string or path",
 				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_CA_PRIV_KEY"), jsonValSrc("certificates.ca_priv_key")),
 			},
-			&cli.StringFlag{
-				Name:    "client-id",
-				Usage:   "OAuth Client ID",
-				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_CLIENT_ID"), jsonValSrc("oauth.client_id")),
-			},
-			&cli.StringFlag{
-				Name:    "secret-key",
-				Usage:   "OAuth Secret Key",
-				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_SECRET_KEY"), jsonValSrc("oauth.secret_key")),
-			},
-			&cli.StringFlag{
-				Name:    "client-id-file",
-				Usage:   "Path to file containing OAuth Client ID",
-				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_CLIENT_ID_FILE"), jsonValSrc("oauth.client_id_file")),
-			},
-			&cli.StringFlag{
-				Name:    "secret-key-file",
-				Usage:   "Path to file containing OAuth Secret Key",
-				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_SECRET_KEY_FILE"), jsonValSrc("oauth.secret_key_file")),
-			},
 			&cli.BoolFlag{
 				Name:    "enable-pprof",
 				Usage:   "Enable performance profiling (pprof)",
 				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_ENABLE_PPROF"), jsonValSrc("enable_pprof")),
 			},
+			// Authentication: bypass or google. If neither, no login routes are registered.
 			&cli.BoolFlag{
 				Name:    "bypass-auth",
-				Usage:   "Bypass authentication requirements",
-				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_BYPASS_AUTH"), jsonValSrc("bypass_auth")),
+				Usage:   "Bypass authentication, all requests act as the first user. Cannot be combined with other auth methods",
+				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_BYPASS_AUTH"), jsonValSrc("auth.bypass")),
+			},
+			&cli.StringFlag{
+				Name:    "google-client-id",
+				Usage:   "Google OAuth client ID, enables Google login",
+				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_GOOGLE_CLIENT_ID"), jsonValSrc("auth.google.client_id")),
+			},
+			&cli.StringFlag{
+				Name:    "google-client-id-file",
+				Usage:   "Path to file containing the Google OAuth client ID",
+				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_GOOGLE_CLIENT_ID_FILE"), jsonValSrc("auth.google.client_id_file")),
+			},
+			&cli.StringFlag{
+				Name:    "google-client-secret",
+				Usage:   "Google OAuth client secret",
+				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_GOOGLE_CLIENT_SECRET"), jsonValSrc("auth.google.client_secret")),
+			},
+			&cli.StringFlag{
+				Name:    "google-client-secret-file",
+				Usage:   "Path to file containing the Google OAuth client secret",
+				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_GOOGLE_CLIENT_SECRET_FILE"), jsonValSrc("auth.google.client_secret_file")),
+			},
+			&cli.StringFlag{
+				Name:    "google-redirect-url",
+				Usage:   "URL Google redirects back to after login, must be registered with Google and route to /oauth/authorize",
+				Value:   "http://localhost:8080/oauth/authorize",
+				Sources: cli.NewValueSourceChain(cli.EnvVar("AUTH_GOOGLE_REDIRECT_URL"), jsonValSrc("auth.google.redirect_url")),
 			},
 			&cli.StringFlag{
 				Name:      "log-level",
@@ -178,7 +185,11 @@ func openOptionalOutputFile(cmd *cli.Command, flagName string) (*os.File, error)
 
 // runServer returns errors rather than exiting so the After cleanup (e.g. flushing traces) still runs
 func runServer(ctx context.Context, cmd *cli.Command) error {
-	server, err := newServer(ctx, ConfigureFromCLI(cmd))
+	cfg, err := loadConfigFromCLI(cmd)
+	if err != nil {
+		return fmt.Errorf("invalid configuration: %w", err)
+	}
+	server, err := newServer(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("AuthServer failed to initialize: %w", err)
 	}

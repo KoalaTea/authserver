@@ -3,11 +3,12 @@
         "ca": "server/nopush/authserverCA.pem",
         "ca_priv_key": "server/nopush/authserverCAPrivKey.pem"
     },
-    "oauth": {
-        "client_id": "your-client-id.apps.googleusercontent.com",
-        "secret_key": "your-client-secret",
-        "client_id_file": "server/nopush/oauthclient",
-        "secret_key_file": "server/nopush/oauthsecret"
+    "auth": {
+        "google": {
+            "client_id_file": "server/nopush/oauthclient",
+            "client_secret_file": "server/nopush/oauthsecret",
+            "redirect_url": "http://localhost:8080/oauth/authorize"
+        }
     },
     "logging": {
         "level": "info",
@@ -17,6 +18,5 @@
         "file": ".authserver/traces.txt",
         "grpc_endpoint": "localhost:4317"
     },
-    "enable_pprof": false,
-    "bypass_auth": false
+    "enable_pprof": false
 }
